@@ -1,0 +1,201 @@
+import { readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { Plugin } from "@opencode/plugin"
+
+/**
+ * Tunguard RAG (VM 105) as OpenCode tools.
+ *
+ *   knowhow.search  — retrieval only, multi-query expansion, ~0.5 s
+ *   knowhow.ask     — full RAG answer through vLLM (slow, optional)
+ *   knowhow.status  — collection stats
+ *
+ * The LAN API requires a bearer token. Resolution order:
+ *   plugin options.apiKey -> KNOWHOW_KEY env -> ~/.config/opencode/knowhow.key
+ *
+ * Options (global opencode.jsonc):
+ *   { "package": ".../knowhow-rag", "options": { "baseUrl": "http://192.168.11.108:8100" } }
+ */
+
+const DEFAULT_URL = "http://192.168.11.108:8100"
+const SEARCH_TIMEOUT_MS = 20_000
+const ASK_TIMEOUT_MS = 180_000
+const MAX_OUTPUT_CHARS = 4_000
+
+type Hit = {
+  source: string
+  section: string
+  chunk_index: number
+  score: number
+  text: string
+}
+
+function readKeyFile(): string {
+  try {
+    return readFileSync(join(homedir(), ".config", "opencode", "knowhow.key"), "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
+function abortAfter(ms: number, outer?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(ms)
+  const anyOf = (AbortSignal as unknown as { any?: (s: AbortSignal[]) => AbortSignal }).any
+  if (anyOf && outer) return anyOf([timeout, outer])
+  return timeout
+}
+
+function fmt(hits: Hit[], query: string): string {
+  if (!hits.length) return `No results for "${query}".`
+  const lines: string[] = [`Results for "${query}" (${hits.length}):`]
+  let used = lines[0].length
+  hits.forEach((h, i) => {
+    const name = h.source.split(/[\\/]/).pop() ?? h.source
+    const head = `\n[${i + 1}] ${name} :: ${h.section} :: chunk #${h.chunk_index} (score ${h.score.toFixed(3)})\n${h.source}`
+    const body = h.text.replace(/\s+/g, " ").trim().slice(0, 700)
+    const block = `${head}\n${body}`
+    if (used + block.length > MAX_OUTPUT_CHARS) return
+    lines.push(block)
+    used += block.length
+  })
+  return lines.join("\n")
+}
+
+/** Fire/tunnel corpus: adding domain terms in EN/SK improves recall for the
+ * small 0.6B embedding model, which is weak on Slovak-only queries. */
+function variants(query: string): string[] {
+  const q = query.trim()
+  const out = [q]
+  if (!/tunnel|tunel|požiar|poziar|fire|brand/i.test(q)) {
+    out.push(`${q} fire safety tunnel`)
+  }
+  return out
+}
+
+export default Plugin.define({
+  id: "knowhow-rag",
+  async setup(ctx) {
+    const base = ((ctx.options.baseUrl as string) ?? process.env.KNOWHOW_URL ?? DEFAULT_URL).replace(/\/+$/, "")
+    const key = (ctx.options.apiKey as string) ?? process.env.KNOWHOW_KEY ?? readKeyFile()
+
+    const call = async (path: string, body: unknown, ms: number, signal?: AbortSignal) => {
+      if (!key) throw new Error("knowhow: no API key (set KNOWHOW_KEY or ~/.config/opencode/knowhow.key)")
+      const res = await fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify(body),
+        signal: abortAfter(ms, signal),
+      })
+      if (res.status === 401) throw new Error("knowhow: API key rejected (401)")
+      if (res.status === 429) throw new Error("knowhow: rate limit reached, try again shortly")
+      if (!res.ok) throw new Error(`knowhow: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`)
+      return (await res.json()) as Record<string, unknown>
+    }
+
+    const getInfo = async (signal?: AbortSignal) => {
+      if (!key) throw new Error("knowhow: no API key")
+      const res = await fetch(`${base}/info`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: abortAfter(SEARCH_TIMEOUT_MS, signal),
+      })
+      if (!res.ok) throw new Error(`knowhow: HTTP ${res.status}`)
+      return (await res.json()) as Record<string, unknown>
+    }
+
+    const search = async (query: string, topK: number, section?: string, signal?: AbortSignal) => {
+      const merged = new Map<string, Hit>()
+      // Variants run in parallel: same recall, one variant's latency instead
+      // of the sum (each variant is a separate request against the rate limit).
+      const datas = await Promise.all(
+        variants(query).map((v) =>
+          call("/search", { query: v, top_k: Math.min(topK * 2, 20), section: section || undefined }, SEARCH_TIMEOUT_MS, signal),
+        ),
+      )
+      for (const data of datas) {
+        for (const hit of (data.results as Hit[]) ?? []) {
+          const k = `${hit.source}#${hit.chunk_index}`
+          const prev = merged.get(k)
+          if (!prev || hit.score > prev.score) merged.set(k, hit)
+        }
+      }
+      return [...merged.values()].sort((a, b) => b.score - a.score).slice(0, topK)
+    }
+
+    await ctx.tool.transform((editor) => {
+      editor.namespace({
+        name: "knowhow",
+        description: "Internal engineering knowledge base: fire safety, road/rail tunnels, ventilation, standards (STN, ČSN, EN, NFPA, ASHRAE, SIA), incident reports. ~10k documents / 1.36M chunks from the NAS.",
+      })
+
+      editor.add({
+        name: "search",
+        description:
+          "Semantic search over the internal knowledge base (retrieval only, no LLM). Returns file paths, section, chunk index, score and text snippets. Use it for questions about fire safety, tunnels, ventilation, standards and past incidents, then cite the file and section.",
+        input: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Question or keywords; Slovak, Czech, German or English" },
+            top_k: { type: "integer", minimum: 1, maximum: 10, description: "Number of results (default 5)" },
+            section: { type: "string", description: "Optional folder/section filter, e.g. NFPA or 09_PBS_SK" },
+          },
+          required: ["query"],
+          additionalProperties: false,
+        },
+        options: { namespace: "knowhow" },
+        execute: async (input, context) => {
+          const { query, top_k, section } = input as { query: string; top_k?: number; section?: string }
+          try {
+            const hits = await search(query, top_k ?? 5, section, context.signal)
+            return { content: fmt(hits, query) }
+          } catch (err) {
+            return { content: `knowhow.search failed: ${(err as Error).message}` }
+          }
+        },
+      })
+
+      editor.add({
+        name: "ask",
+        description:
+          "Ask the RAG pipeline for a written answer (in the same language as the question) grounded in the knowledge base (uses the shared vLLM; slow, 5-30 s). Prefer 'search' unless you need a synthesized answer.",
+        input: {
+          type: "object",
+          properties: {
+            question: { type: "string" },
+            top_k: { type: "integer", minimum: 1, maximum: 10 },
+          },
+          required: ["question"],
+          additionalProperties: false,
+        },
+        options: { namespace: "knowhow" },
+        execute: async (input, context) => {
+          const { question, top_k } = input as { question: string; top_k?: number }
+          try {
+            const data = await call("/query", { query: question, top_k: top_k ?? 5, generate: true }, ASK_TIMEOUT_MS, context.signal)
+            const sources = (data.sources as Hit[]) ?? []
+            const list = sources
+              .map((s, i) => `[${i + 1}] ${s.source.split(/[\\/]/).pop()} :: ${s.section} :: #${s.chunk_index}`)
+              .join("\n")
+            return { content: `${String(data.answer ?? "")}\n\nSources:\n${list}`.slice(0, MAX_OUTPUT_CHARS) }
+          } catch (err) {
+            return { content: `knowhow.ask failed: ${(err as Error).message}` }
+          }
+        },
+      })
+
+      editor.add({
+        name: "status",
+        description: "Knowledge base stats: document/chunk count and index status.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "knowhow" },
+        execute: async (_input, context) => {
+          try {
+            const info = await getInfo(context.signal)
+            return { content: JSON.stringify(info) }
+          } catch (err) {
+            return { content: `knowhow.status failed: ${(err as Error).message}` }
+          }
+        },
+      })
+    })
+  },
+})
