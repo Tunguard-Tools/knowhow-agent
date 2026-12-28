@@ -6,9 +6,14 @@ import { Plugin } from "@opencode/plugin"
 /**
  * Tunguard RAG (VM 105) as OpenCode tools.
  *
+ *   knowhow.collections — list dense collections the agent may search
  *   knowhow.search  — retrieval only, multi-query expansion, ~0.5 s
  *   knowhow.ask     — full RAG answer through vLLM (slow, optional)
  *   knowhow.status  — collection stats
+ *
+ * Collection selection: `knowhow.search`/`ask` accept an optional `collection`
+ * argument. If omitted the server's default collection is used. The agent can
+ * discover available collections first via `knowhow.collections`.
  *
  * The LAN API requires a bearer token. Resolution order:
  *   plugin options.apiKey -> KNOWHOW_KEY env -> ~/.config/opencode/knowhow.key
@@ -102,13 +107,23 @@ export default Plugin.define({
       return (await res.json()) as Record<string, unknown>
     }
 
-    const search = async (query: string, topK: number, section?: string, signal?: AbortSignal) => {
+    const getCollections = async (signal?: AbortSignal) => {
+      if (!key) throw new Error("knowhow: no API key")
+      const res = await fetch(`${base}/collections`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: abortAfter(SEARCH_TIMEOUT_MS, signal),
+      })
+      if (!res.ok) throw new Error(`knowhow: HTTP ${res.status}`)
+      return (await res.json()) as Record<string, unknown>
+    }
+
+    const search = async (query: string, topK: number, section?: string, signal?: AbortSignal, collection?: string) => {
       const merged = new Map<string, Hit>()
       // Variants run in parallel: same recall, one variant's latency instead
       // of the sum (each variant is a separate request against the rate limit).
       const datas = await Promise.all(
         variants(query).map((v) =>
-          call("/search", { query: v, top_k: Math.min(topK * 2, 20), section: section || undefined }, SEARCH_TIMEOUT_MS, signal),
+          call("/search", { query: v, top_k: Math.min(topK * 2, 20), section: section || undefined, collection: collection || undefined }, SEARCH_TIMEOUT_MS, signal),
         ),
       )
       for (const data of datas) {
@@ -124,7 +139,7 @@ export default Plugin.define({
     await ctx.tool.transform((editor) => {
       editor.namespace({
         name: "knowhow",
-        description: "Internal engineering knowledge base: fire safety, road/rail tunnels, ventilation, standards (STN, ČSN, EN, NFPA, ASHRAE, SIA), incident reports. ~10k documents / 1.36M chunks from the NAS.",
+        description: "Internal engineering knowledge base: fire safety, road/rail tunnels, ventilation, standards (STN, ČSN, EN, NFPA, ASHRAE, SIA), incident reports. ~10k documents / 1.36M chunks from the NAS. Multiple dense collections may exist; list them with knowhow.collections.",
       })
 
       editor.add({
@@ -137,15 +152,19 @@ export default Plugin.define({
             query: { type: "string", description: "Question or keywords; Slovak, Czech, German or English" },
             top_k: { type: "integer", minimum: 1, maximum: 10, description: "Number of results (default 5)" },
             section: { type: "string", description: "Optional folder/section filter, e.g. NFPA or 09_PBS_SK" },
+            collection: {
+              type: "string",
+              description: "Optional dense collection to search in. Omit to use the default (main) collection. Discover names via knowhow.collections.",
+            },
           },
           required: ["query"],
           additionalProperties: false,
         },
         options: { namespace: "knowhow" },
         execute: async (input, context) => {
-          const { query, top_k, section } = input as { query: string; top_k?: number; section?: string }
+          const { query, top_k, section, collection } = input as { query: string; top_k?: number; section?: string; collection?: string }
           try {
-            const hits = await search(query, top_k ?? 5, section, context.signal)
+            const hits = await search(query, top_k ?? 5, section, context.signal, collection)
             return { content: fmt(hits, query) }
           } catch (err) {
             return { content: `knowhow.search failed: ${(err as Error).message}` }
@@ -162,15 +181,19 @@ export default Plugin.define({
           properties: {
             question: { type: "string" },
             top_k: { type: "integer", minimum: 1, maximum: 10 },
+            collection: {
+              type: "string",
+              description: "Optional dense collection to search in. Omit to use the default (main) collection. Discover names via knowhow.collections.",
+            },
           },
           required: ["question"],
           additionalProperties: false,
         },
         options: { namespace: "knowhow" },
         execute: async (input, context) => {
-          const { question, top_k } = input as { question: string; top_k?: number }
+          const { question, top_k, collection } = input as { question: string; top_k?: number; collection?: string }
           try {
-            const data = await call("/query", { query: question, top_k: top_k ?? 5, generate: true }, ASK_TIMEOUT_MS, context.signal)
+            const data = await call("/query", { query: question, top_k: top_k ?? 5, generate: true, collection: collection || undefined }, ASK_TIMEOUT_MS, context.signal)
             const sources = (data.sources as Hit[]) ?? []
             const list = sources
               .map((s, i) => `[${i + 1}] ${s.source.split(/[\\/]/).pop()} :: ${s.section} :: #${s.chunk_index}`)
@@ -193,6 +216,35 @@ export default Plugin.define({
             return { content: JSON.stringify(info) }
           } catch (err) {
             return { content: `knowhow.status failed: ${(err as Error).message}` }
+          }
+        },
+      })
+
+      editor.add({
+        name: "collections",
+        description:
+          "List the dense collections available on the RAG server (name, point count, status) plus which one is the default. Call this before knowhow.search/ask when the user wants a specific collection or when unsure where a topic lives.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { namespace: "knowhow" },
+        execute: async (_input, context) => {
+          try {
+            const data = await getCollections(context.signal)
+            const rows = (data.collections as Array<Record<string, unknown>>) ?? []
+            const def = String(data.default ?? "")
+            const lines = [`Default collection: ${def || "?"}`]
+            if (!rows.length) lines.push("(no collections reported)")
+            for (const c of rows) {
+              const name = String(c.collection ?? "?")
+              const mark = name === def ? " (default)" : ""
+              if (c.error) {
+                lines.push(`- ${name}: error — ${c.error}`)
+              } else {
+                lines.push(`- ${name}${mark}: ${c.points_count ?? "?"} points, status ${c.status ?? "?"}`)
+              }
+            }
+            return { content: lines.join("\n") }
+          } catch (err) {
+            return { content: `knowhow.collections failed: ${(err as Error).message}` }
           }
         },
       })
