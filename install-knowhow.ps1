@@ -230,9 +230,10 @@ if ($AllOk) {
     Write-Host "    3. Skus:     /knowhow Co vieme o tuneloch?" -ForegroundColor Gray
     Write-Host ""
     Write-Host "  Dostupne nastroje:" -ForegroundColor White
-    Write-Host "    knowhow.search  - rychlé hladanie (~0.5 s)" -ForegroundColor Gray
-    Write-Host "    knowhow.ask     - syntetizovana odpoved (5-30 s)" -ForegroundColor Gray
-    Write-Host "    knowhow.status  - statistiky indexu" -ForegroundColor Gray
+    Write-Host "    knowhow.search      - rychlé hladanie (~0.5 s)" -ForegroundColor Gray
+    Write-Host "    knowhow.ask         - syntetizovana odpoved (5-30 s)" -ForegroundColor Gray
+    Write-Host "    knowhow.status      - statistiky indexu" -ForegroundColor Gray
+    Write-Host "    knowhow.collections - zoznam kolekcii + predvolena" -ForegroundColor Gray
 } else {
     Write-Host ""
     Write-Host "  >>> Instalacia nedokoncena - niektoré subory chybaju." -ForegroundColor Yellow
