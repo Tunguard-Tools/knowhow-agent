@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
+import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, basename } from "node:path"
 import { Plugin } from "@opencode/plugin"
 
 /**
@@ -245,6 +246,75 @@ export default Plugin.define({
             return { content: lines.join("\n") }
           } catch (err) {
             return { content: `knowhow.collections failed: ${(err as Error).message}` }
+          }
+        },
+      })
+
+      editor.add({
+        name: "upload",
+        description:
+          "Upload a document to the RAG knowledge base. Reads a local file and ingests it into the 'technical' collection. Supports PDF, DOC, DOCX, PPT, PPTX, TXT, MD, RTF, HTML. Max 50 MB.",
+        input: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Absolute or relative path to the file to upload" },
+            section: { type: "string", description: "Optional section/project label for metadata" },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        options: { namespace: "knowhow" },
+        execute: async (input, context) => {
+          const { path: filePath, section } = input as { path: string; section?: string }
+          try {
+            // Read file
+            const buffer = readFileSync(filePath)
+            const sizeMB = buffer.length / (1024 * 1024)
+            if (sizeMB > 50) {
+              return { content: `knowhow.upload failed: file too large (${sizeMB.toFixed(1)} MB, max 50 MB)` }
+            }
+
+            // Build multipart form data
+            const formData = new FormData()
+            const fileName = basename(filePath)
+            const blob = new Blob([buffer])
+            formData.append("file", blob, fileName)
+            if (section) {
+              formData.append("section", section)
+            }
+
+            // Upload
+            const headers: Record<string, string> = {}
+            if (key) {
+              headers["Authorization"] = `Bearer ${key}`
+            }
+
+            const res = await fetch(`${base}/ingest`, {
+              method: "POST",
+              headers,
+              body: formData,
+              signal: abortAfter(ASK_TIMEOUT_MS, context.signal),
+            })
+
+            if (!res.ok) {
+              const text = await res.text()
+              return { content: `knowhow.upload failed: HTTP ${res.status} ${text.slice(0, 200)}` }
+            }
+
+            const result = await res.json() as Record<string, unknown>
+            const lines = [
+              `✓ Uploaded: ${fileName}`,
+              `  Collection: ${result.collection}`,
+              `  Chunks: ${result.chunks}`,
+              `  Characters: ${result.chars}`,
+              `  Time: ${result.took_ms} ms`,
+            ]
+            if (result.status === "empty" || result.status === "no_chunks") {
+              lines.push(`  Warning: ${result.detail || result.status}`)
+            }
+            return { content: lines.join("\n") }
+          } catch (err) {
+            return { content: `knowhow.upload failed: ${(err as Error).message}` }
           }
         },
       })
