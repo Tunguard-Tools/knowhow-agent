@@ -1,12 +1,14 @@
 # Interná znalostná báza (Tunguard RAG)
 
-Na otázky o požiarnej bezpečnosti, tuneloch, vetraní, noriem a minulých incidentoch
+Na otázky o požiarnej bezpečnosti, tuneloch, vetraní, normách a minulých incidentoch
 použi nástroj `knowhow.search` **skôr**, než začneš odpovedať z vlastných znalostí.
 
 - `knowhow.search` — rýchle hľadanie (~0,5 s), vráti súbor, sekciu, chunk a snippet.
 - `knowhow.ask` — syntetizovaná odpoveď podložená bázou; používaj len keď ju potrebuješ,
   je pomalá (5–30 s). Odpovedz v rovnakom jazyku, v akom je otázka položená.
 - `knowhow.status` — počet dokumentov/chunkov a stav indexu.
+- `knowhow.collections` — zoznam dostupných kolekcii na serveri (názov, počet bodov,
+  stav) a ktorá je predvolená.
 
 Pravidlá:
 
@@ -17,3 +19,7 @@ Pravidlá:
 3. Nevymýšľaj si čísla, klauzuly ani parametre — buď z výsledkov, alebo výslovne uveď,
    že to v báze nie je.
 4. `top_k` drž do 10; výsledky sú citácie, nie kontext na kopírovanie celý.
+5. **Kolekcie:** `search`/`ask` majú voliteľný parameter `collection`. Ak ho neuvedieš,
+   použije sa predvolená kolekcia servera. Keď používateľ pýta konkrétnu oblasť
+   (napr. „hľadaj v kolekcii X"), najprv zavolaj `knowhow.collections`, zisti presný
+   názov a ten vlož do `collection`. Ak si nie si istý, kde téma je, spýtaj sa.
