@@ -12,6 +12,7 @@ znalostnej baze (~10 000 dokumentov, 1.36 miliona chunkov):
 | `knowhow.search` | Semantické vyhladavanie - vrati subory, sekcie, snippety | ~0.5 s |
 | `knowhow.ask` | Syntetizovana odpoved cez vLLM | 5-30 s |
 | `knowhow.status` | Statistiky indexu (pocet dokumentov, chunkov) | okamzite |
+| `knowhow.collections` | Zoznam dostupnych kolekcii a koja je predvolena | okamzite |
 
 ## Predpoklady
 
